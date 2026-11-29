@@ -39,6 +39,7 @@ try:
 except ImportError:                                   # very old mutagen
     _BitrateMode = None
 
+import ipod_models
 from ipoddb import (ITunesDB, ITunesDBError, NewTrack, UnsupportedDatabase)
 
 # ---- what the iPod can play as-is, and what we convert ---------------------
@@ -129,8 +130,17 @@ class IPod:
     def label(self) -> str:
         return f"{self.root}" + (f" ({self.model})" if self.model else "")
 
+    @property
+    def model_info(self):
+        return ipod_models.describe(self.model)
+
     def free_bytes(self) -> int:
         return shutil.disk_usage(self.root).free
+
+    def usage(self) -> Tuple[int, int]:
+        """(total bytes, free bytes) of the iPod's disk."""
+        u = shutil.disk_usage(self.root)
+        return u.total, u.free
 
 
 def _sysinfo_model(root: str) -> str:
@@ -419,9 +429,13 @@ class Result:
     ignored: List[str] = field(default_factory=list)               # not audio (covers, .txt ...)
     cancelled: bool = False
     device_trouble: bool = False       # some failure was Windows/iPod I/O, not the song itself
+    track_ids: List[int] = field(default_factory=list)   # iPod track id of every song now on it
+    new_track_ids: List[int] = field(default_factory=list)   # ... of those, the ones just added
+    playlist_added: int = 0            # how many songs were put into the requested playlist
+    playlist_id: Optional[int] = None  # the playlist they went into (also when it was just created)
 
 
-def _copy_to_ipod(src: str, dest: str, expected_size: int) -> None:
+def _copy_to_ipod(src: str, dest: str, expected_size: int, on_bytes=None) -> None:
     """Copy *src* onto the iPod and make sure it is really there.
 
     Raises SongError when the *song file* can't be read or the iPod is full, and
@@ -433,6 +447,7 @@ def _copy_to_ipod(src: str, dest: str, expected_size: int) -> None:
         fin = open(src, "rb")
     except OSError as e:
         raise SongError(f"cannot read the file ({os_error_text(e)})") from e
+    done = 0
     with fin:
         try:
             with open(dest, "wb") as fout:
@@ -444,6 +459,11 @@ def _copy_to_ipod(src: str, dest: str, expected_size: int) -> None:
                     if not block:
                         break
                     fout.write(block)
+                    done += len(block)
+                    if on_bytes:
+                        on_bytes(done, False)
+                if on_bytes:
+                    on_bytes(done, True)              # now waiting for the iPod's disk to confirm
                 fout.flush()
                 os.fsync(fout.fileno())
             if os.path.getsize(dest) != expected_size:
@@ -527,18 +547,57 @@ def _write_database_atomically(ipod: IPod, data: bytes):
                 pass
 
 
+def _commit_database(ipod: IPod, db: ITunesDB, expected_tracks: Optional[int] = None) -> None:
+    """Re-read what we are about to write, back the old database up, replace it atomically."""
+    data = db.to_bytes()
+    check = ITunesDB(data)
+    if expected_tracks is not None and len(check) != expected_tracks:
+        raise ITunesDBError("track count mismatch after update")
+    _backup_database(ipod)
+    _write_database_atomically(ipod, data)
+
+
+def edit_database(ipod: IPod, mutate: Callable[[ITunesDB], object]):
+    """Load the iPod's database fresh, let *mutate(db)* change it, verify and save it.
+
+    Used for everything that only touches the database (playlists, ordering).  Nothing is
+    written unless the changed database re-parses cleanly; the old one is backed up first.
+    Returns whatever *mutate* returns.  Raises IPodError with a message fit for the user.
+    """
+    db = load_database(ipod)
+    try:
+        out = mutate(db)
+        _commit_database(ipod, db, len(db))
+        return out
+    except (KeyError, ValueError) as e:                  # e.g. "no such playlist"
+        raise IPodError(str(e.args[0]) if e.args else str(e)) from e
+    except (ITunesDBError, OSError) as e:
+        why = os_error_text(e) if isinstance(e, OSError) else str(e)
+        raise IPodError(f"Could not update the iPod database ({why}). The iPod is unchanged. "
+                        + (DEVICE_HELP if is_device_error(e) else "")) from e
+
+
 def add_songs(ipod: IPod, paths: Iterable[str],
               progress: Optional[Callable[[int, int, str], None]] = None,
               log: Optional[Callable[[str, str], None]] = None,
-              cancel: Optional[threading.Event] = None) -> Result:
+              cancel: Optional[threading.Event] = None,
+              playlist: Optional[int] = None,
+              new_playlist: Optional[str] = None,
+              activity: Optional[Callable[[str, int, int], None]] = None) -> Result:
     """Copy songs onto the iPod and register them.  Returns what happened.
 
     progress(i, total, label) is called before each file; log(level, text) with
-    level in {"ok", "skip", "error", "info"}.
+    level in {"ok", "skip", "error", "info"}.  With *playlist* (a playlist id) every song
+    that is on the iPod afterwards - new ones and ones that were already there - is also
+    put into that playlist, in one atomic database update.  *new_playlist* does the same
+    for a playlist that is created (with that name) in that same update.  activity(text, done,
+    total) says what is happening right now inside the current file (reading, converting,
+    copying n of m bytes, waiting for the disk, saving the list) - for a live progress display.
     """
     result = Result()
     say = log or (lambda level, text: None)
     tick = progress or (lambda i, n, label: None)
+    doing = activity or (lambda text, done, total: None)
 
     files, ignored = expand_inputs(paths)
     result.ignored = ignored
@@ -547,7 +606,13 @@ def add_songs(ipod: IPod, paths: Iterable[str],
 
     db = load_database(ipod)
     existing_count = len(db)
-    seen = set()                      # (title, artist, album) within this batch
+    if playlist is not None:
+        try:
+            db.playlist(playlist)
+        except KeyError:
+            raise IPodError("That playlist no longer exists on the iPod. Nothing was changed.") from None
+    seen = {}                         # (title, artist, album) -> index in new_tracks, within this batch
+    refs: List[Tuple[str, int]] = []  # per song now on the iPod: ("new", index) | ("old", track id)
     new_tracks: List[NewTrack] = []
     copied: List[str] = []            # files we put on the iPod (for rollback)
     db_written = False
@@ -572,6 +637,7 @@ def add_songs(ipod: IPod, paths: Iterable[str],
             tick(i, total, name)
             temp_converted = None
             try:
+                doing("Reading", 0, 0)
                 reason = needs_conversion(src)
                 use = src
                 if reason:
@@ -581,6 +647,7 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                         raise SongError(f"{reason}, and ffmpeg was not found to convert it "
                                         "(put ffmpeg.exe next to this program, or install ffmpeg)")
                     say("info", f"Converting {name} to MP3 ({reason})")
+                    doing("Converting to MP3", 0, 0)
                     use = temp_converted = convert_to_mp3(src, workdir, ffmpeg)
                 song = read_song(use, tag_source=src if temp_converted else None,
                                  fallback_title=os.path.splitext(name)[0])
@@ -588,7 +655,9 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                     raise SongError("the file has no audio or is damaged")
 
                 key = (song.title.strip().lower(), song.artist.strip().lower(), song.album.strip().lower())
-                if key in seen or db.has_duplicate(song.title, song.artist, song.album):
+                old_id = db.find_duplicate(song.title, song.artist, song.album)
+                if key in seen or old_id is not None:
+                    refs.append(("new", seen[key]) if key in seen else ("old", old_id))
                     result.skipped.append((src, "already on the iPod"))
                     say("skip", f"Already on the iPod: {song.display}")
                     continue
@@ -605,10 +674,16 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                 ext = os.path.splitext(use)[1].lower()
                 dest, ipod_path = _pick_destination(ipod, ext)
                 copied.append(dest)               # from here on a rollback must remove it
+                def on_bytes(done_bytes, flushing, _size=size):
+                    doing("Waiting for the iPod's disk" if flushing else "Copying", done_bytes, _size)
+
+                say("info", f"{name}: copying {size / 1e6:.1f} MB to {os.path.basename(os.path.dirname(dest))}")
+                started = time.time()
                 try:
                     for attempt in (1, 2):        # one retry: USB hiccups do happen
                         try:
-                            _copy_to_ipod(use, dest, size)
+                            _copy_to_ipod(use, dest, size, on_bytes)
+                            say("info", f"{name}: copied in {time.time() - started:.1f} s")
                             break
                         except DeviceIOError as e:
                             if attempt == 2:
@@ -621,7 +696,8 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                     raise
                 device_failures = 0
 
-                seen.add(key)
+                seen[key] = len(new_tracks)
+                refs.append(("new", len(new_tracks)))
                 new_tracks.append(NewTrack(
                     title=song.title, artist=song.artist, album=song.album,
                     albumartist=song.albumartist, genre=song.genre, composer=song.composer,
@@ -651,21 +727,28 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                     except OSError:
                         pass
 
-        if new_tracks:
+        if new_tracks or ((playlist is not None or new_playlist) and refs):
+            doing("Saving the song list on the iPod", 0, 0)
             try:
-                db.add_tracks(new_tracks)
-                data = db.to_bytes()
-                check = ITunesDB(data)                       # re-read what we are about to write
-                if len(check) != existing_count + len(new_tracks):
-                    raise ITunesDBError("track count mismatch after update")
-                _backup_database(ipod)
-                _write_database_atomically(ipod, data)
+                new_ids = db.add_tracks(new_tracks) if new_tracks else []
+                ids = [new_ids[n] if kind == "new" else n for kind, n in refs]
+                target = playlist
+                if new_playlist and ids:
+                    target = db.create_playlist(new_playlist.strip() or "New Playlist")
+                added_to_playlist = db.add_to_playlist(target, ids) if target is not None else 0
+                _commit_database(ipod, db, existing_count + len(new_tracks))
                 db_written = True
-            except (ITunesDBError, OSError) as e:
-                why = os_error_text(e) if isinstance(e, OSError) else str(e)
+                result.new_track_ids = new_ids
+                result.track_ids = ids
+                result.playlist_added = added_to_playlist
+                result.playlist_id = target
+            except (ITunesDBError, OSError, KeyError, ValueError) as e:
+                why = os_error_text(e) if isinstance(e, OSError) else str(e.args[0] if e.args else e)
                 raise IPodError(f"Could not update the iPod database ({why}). "
                                 "The songs were removed again; the iPod is unchanged. "
                                 + (DEVICE_HELP if is_device_error(e) else "")) from e
+        else:
+            result.track_ids = [n for kind, n in refs if kind == "old"]
     except BaseException as exc:
         if not db_written:
             stuck = cleanup_copied()  # never leave unregistered files behind
@@ -805,7 +888,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"iPod:       {ipod.label}")
             print(f"Songs:      {len(db)}")
             print(f"DB version: {db.version:#x}")
-            print(f"Free space: {ipod.free_bytes() / 1e9:.2f} GB")
+            total, free = ipod.usage()
+            print(f"Disk:       {total:,} bytes total, {free:,} bytes free (what Windows reports for {ipod.root})")
+            print(f"            = {total / 1024 ** 3:.2f} GB total, {free / 1024 ** 3:.2f} GB free "
+                  "(1 GB = 1024 MB, like File Explorer)")
+            print(f"Music:      {sum(t.size for t in db.tracks) / 1024 ** 3:.2f} GB listed in the database")
             return 0
         res = add_songs(ipod, args.paths,
                         progress=lambda i, n, label: print(f"[{i}/{n}] {label}", flush=True),

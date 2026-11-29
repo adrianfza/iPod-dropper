@@ -201,10 +201,10 @@ class EndToEnd(unittest.TestCase):
     def test_dying_ipod_after_some_songs_rolls_those_back_too(self):
         real, calls = ipod_sync._copy_to_ipod, {"n": 0}
 
-        def copy(src, dest, size):
+        def copy(src, dest, size, on_bytes=None):
             calls["n"] += 1
             if calls["n"] <= 3:
-                return real(src, dest, size)                         # 3 songs make it...
+                return real(src, dest, size, on_bytes)               # 3 songs make it...
             raise ipod_sync.DeviceIOError("writing to the iPod failed (Windows error 1117)")
 
         with mock.patch.object(ipod_sync, "_RETRY_PAUSE", 0), \
@@ -297,6 +297,86 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("1117", str(cm.exception))
         self.assertEqual(self.music_files(), [])
 
+    # ---- playlists ---------------------------------------------------------------------------
+    def playlists(self):
+        return {p.name: p for p in ipod_sync.load_database(self.ipod).playlists}
+
+    def test_drop_into_an_existing_playlist(self):
+        faves = self.playlists()["Faves"]
+        before = list(faves.track_ids)
+        res = add_songs(self.ipod, [self.src], playlist=faves.id)
+        self.assertEqual((len(res.added), res.failed), (self.expected, []))
+        self.assertEqual(res.playlist_added, self.expected)
+        self.assertEqual(res.playlist_id, faves.id)
+        self.assertEqual(sorted(res.new_track_ids), sorted(res.track_ids))
+        self.assertEqual(self.playlists()["Faves"].track_ids, before + res.track_ids)
+        tracks, playlists = base.libgpod_dump(self.mp)               # libgpod agrees
+        got = {p[0]: p[2:] for p in playlists}["Faves"]
+        self.assertEqual(got, [str(i) for i in before + res.track_ids])
+        self.assertEqual(len(tracks), 4 + self.expected)
+
+    def test_songs_already_on_the_ipod_still_go_into_the_playlist(self):
+        add_songs(self.ipod, [self.src])                              # everything is on the iPod now
+        faves = self.playlists()["Faves"]
+        res = add_songs(self.ipod, [self.src], playlist=faves.id)
+        self.assertEqual(len(res.added), 0)
+        self.assertEqual(len(res.skipped), self.expected)
+        self.assertEqual(res.playlist_added, self.expected)           # reused, not copied again
+        self.assertEqual(len(self.music_files()), self.expected)
+        self.assertEqual(len(self.playlists()["Faves"].track_ids), 2 + self.expected)
+        again = add_songs(self.ipod, [self.src], playlist=faves.id)   # and never twice in one playlist
+        self.assertEqual(again.playlist_added, 0)
+        self.assertEqual(len(self.playlists()["Faves"].track_ids), 2 + self.expected)
+
+    def test_drop_creates_a_playlist_in_the_same_update(self):
+        res = add_songs(self.ipod, [self.src], new_playlist="Road Trip")
+        pl = self.playlists()["Road Trip"]
+        self.assertEqual(pl.id, res.playlist_id)
+        self.assertEqual(pl.track_ids, res.track_ids)
+        self.assertEqual(len(pl.track_ids), self.expected)
+        names = [p[0] for p in base.libgpod_dump(self.mp)[1]]
+        self.assertEqual(names, ["iPod", "Faves", "Road Trip"])
+
+    def test_missing_playlist_is_refused_before_anything_is_copied(self):
+        with self.assertRaises(IPodError) as cm:
+            add_songs(self.ipod, [self.src], playlist=123456789)
+        self.assertIn("no longer exists", str(cm.exception))
+        self.assertEqual(base.read_db(self.mp), self.db_before)
+        self.assertEqual(self.music_files(), [])
+
+    def test_failed_database_update_with_a_playlist_still_rolls_back(self):
+        faves = self.playlists()["Faves"]
+        with mock.patch.object(ipod_sync, "_write_database_atomically", side_effect=io_error()):
+            with self.assertRaises(IPodError):
+                add_songs(self.ipod, [self.src], playlist=faves.id)
+        self.assertEqual(base.read_db(self.mp), self.db_before)
+        self.assertEqual(self.music_files(), [])
+
+    def test_edit_database_saves_backs_up_and_verifies(self):
+        faves = self.playlists()["Faves"]
+        ids = ipod_sync.edit_database(self.ipod, lambda db: db.create_playlist("Mix", faves.track_ids))
+        self.assertTrue(ids)
+        self.assertEqual(self.playlists()["Mix"].track_ids, faves.track_ids)
+        folder = os.path.join(self.mp, "iPod_Control", "iTunes")
+        self.assertIn(ipod_sync.ORIGINAL_BACKUP, os.listdir(folder))
+        with open(os.path.join(folder, ipod_sync.ORIGINAL_BACKUP), "rb") as f:
+            self.assertEqual(f.read(), self.db_before)
+
+    def test_edit_database_turns_mistakes_into_clear_errors_and_changes_nothing(self):
+        with self.assertRaises(IPodError) as cm:
+            ipod_sync.edit_database(self.ipod, lambda db: db.rename_playlist(42, "x"))
+        self.assertTrue(str(cm.exception))
+        with self.assertRaises(IPodError):
+            ipod_sync.edit_database(self.ipod, lambda db: db.create_playlist("Bad", [999999]))
+        self.assertEqual(base.read_db(self.mp), self.db_before)
+
+    def test_model_is_described(self):
+        info = self.ipod.model_info
+        self.assertEqual((info.family, info.capacity_gb, info.editable), ("classic", 20, True))
+        self.assertIn("4th generation", info.summary)
+        total, free = self.ipod.usage()
+        self.assertTrue(0 < free <= total)
+
     # ---- the "check" diagnostic ---------------------------------------------------------------
     def run_check(self, song=None):
         lines = []
@@ -375,6 +455,23 @@ class EndToEnd(unittest.TestCase):
         tracks, _ = base.libgpod_dump(self.mp)
         self.assertEqual(len(tracks), 4 + len(res.added))
         self.assertEqual(len(self.music_files()), len(res.added))
+
+    def test_activity_reports_what_is_happening_inside_a_file(self):
+        events = []
+        res = add_songs(self.ipod, [self.src], activity=lambda text, done, total: events.append((text, done, total)))
+        self.assertEqual(len(res.added), self.expected)
+        stages = [e[0] for e in events]
+        for wanted in ("Reading", "Copying", "Waiting for the iPod's disk", "Saving the song list on the iPod"):
+            self.assertIn(wanted, stages)
+        copying = [(d, t) for text, d, t in events if text == "Copying"]
+        self.assertTrue(all(0 < d <= t for d, t in copying))          # bytes grow up to the file's size
+        self.assertEqual(stages[-1], "Saving the song list on the iPod")
+
+    def test_a_broken_activity_display_cannot_break_the_copy_or_log_timing(self):
+        lines = []
+        res = add_songs(self.ipod, [self.src], log=lambda level, text: lines.append(text))
+        self.assertEqual(len(res.added), self.expected)
+        self.assertTrue(any("copied in" in t for t in lines), "each copy is timed in the log")
 
     def test_cancel_before_anything_changes_nothing(self):
         cancel = threading.Event()

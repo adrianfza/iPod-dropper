@@ -20,7 +20,7 @@ except ImportError:                                           # pragma: no cover
 
 import test_ipoddb as base                                    # noqa: E402
 from test_sync import FFMPEG, make_audio                      # noqa: E402
-import app as appmod                                          # noqa: E402
+import app_classic as appmod                                          # noqa: E402
 import ipod_sync                                              # noqa: E402
 
 setUpModule = base.setUpModule
