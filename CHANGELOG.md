@@ -1,6 +1,7 @@
 # Changelog
 
 ## 2.0.0
+* The window finds Edge/Chrome more reliably (registry + fixed folders, also from Git Bash); `--browsers` shows what it found.
 * New window: clean, Apple-style, light and dark. Shows the iPod's model, name and free space.
 * Playlists: create, rename, delete, reorder; add songs by drag, right-click, paste or drop.
 * Rearrange songs inside a playlist by dragging, or sort it; Undo for every change.

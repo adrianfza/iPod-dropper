@@ -20,9 +20,14 @@ iPod Photo/Color, Mini, 5th gen. It **refuses** to touch iPod nano 3rd gen+, cla
 Or take `iPodDropper.exe` from the [Releases](../../releases) page, or build it yourself by
 double-clicking `build_exe.bat` once (result: `dist\iPodDropper.exe`).
 
-The window is a small web page shown in an app-style window of **Microsoft Edge** (already part of
-Windows 10/11) or **Google Chrome**. It listens only on your own computer, and closing the window ends
-the program.
+The window is a small web page shown in an app-style window (no tabs, no address bar) of
+**Microsoft Edge** (already part of Windows 10/11) or **Google Chrome**. It listens only on your own
+computer, and closing the window ends the program.
+
+If you get an ordinary browser tab instead, the program did not find Edge or Chrome. Run
+`python app.py --browsers` to see what it finds (and send me the output), or point it at one with
+`python app.py --browser "C:\path\to\msedge.exe"`. The details are logged in
+`%LOCALAPPDATA%\iPodDropper\ipoddropper.log`.
 
 MP3, M4A (AAC) and WAV go onto the iPod untouched. FLAC, OGG, Opus, WMA etc. are converted to MP3
 automatically **if `ffmpeg` is available** (`winget install ffmpeg`, or put `ffmpeg.exe` next to the

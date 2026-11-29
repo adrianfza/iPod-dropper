@@ -60,17 +60,54 @@ def single_instance() -> Optional[socket.socket]:
     return s
 
 
+def _dedupe(paths: List[str]) -> List[str]:
+    seen, out = set(), []
+    for p in paths:
+        if not p:
+            continue
+        key = os.path.normcase(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def _windows_registry_path(exe: str) -> Optional[str]:
+    """Where Windows says `exe` (msedge.exe, chrome.exe...) is installed ('App Paths' keys)."""
+    try:
+        import winreg
+    except ImportError:
+        return None
+    sub = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}"
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (0, getattr(winreg, "KEY_WOW64_32KEY", 0), getattr(winreg, "KEY_WOW64_64KEY", 0)):
+            try:
+                with winreg.OpenKey(hive, sub, 0, winreg.KEY_READ | view) as key:
+                    value = winreg.QueryValueEx(key, "")[0]
+                if value:
+                    return os.path.expandvars(str(value)).strip('"')
+            except OSError:
+                continue
+    return None
+
+
 def browser_candidates() -> List[str]:
-    """Browsers that can show a page as an app window, best first."""
+    """Browsers that can show a page as an app window, best first (Edge, Chrome, Brave)."""
     found: List[str] = []
     if sys.platform == "win32":
-        roots = [os.environ.get(k) for k in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")]
-        for root in filter(None, roots):
-            found.append(os.path.join(root, "Microsoft", "Edge", "Application", "msedge.exe"))
-        for root in filter(None, roots):
-            found.append(os.path.join(root, "Google", "Chrome", "Application", "chrome.exe"))
-        for root in filter(None, roots):
-            found.append(os.path.join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+        # Git Bash and some launchers drop variables with brackets in the name, so the usual
+        # folders are also listed literally.
+        roots = _dedupe([os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"),
+                         os.environ.get("ProgramW6432"), os.environ.get("LOCALAPPDATA"),
+                         r"C:\Program Files (x86)", r"C:\Program Files"])
+        for exe, parts in (("msedge.exe", ("Microsoft", "Edge", "Application")),
+                           ("chrome.exe", ("Google", "Chrome", "Application")),
+                           ("brave.exe", ("BraveSoftware", "Brave-Browser", "Application"))):
+            reg = _windows_registry_path(exe)
+            if reg:
+                found.append(reg)
+            for root in roots:
+                found.append(os.path.join(root, *parts, exe))
     elif sys.platform == "darwin":
         for app in ("Microsoft Edge", "Google Chrome", "Brave Browser", "Chromium"):
             found.append(f"/Applications/{app}.app/Contents/MacOS/{app}")
@@ -79,7 +116,7 @@ def browser_candidates() -> List[str]:
         path = shutil.which(name)
         if path:
             found.append(path)
-    return [p for p in found if os.path.isfile(p)]
+    return [p for p in _dedupe(found) if os.path.isfile(p)]
 
 
 def profile_dir() -> str:
@@ -93,6 +130,7 @@ def open_window(url: str, browser: Optional[str] = None, size=(1180, 780)) -> bo
     """Open `url` as an app window.  Falls back to the default browser's normal tab."""
     for exe in ([browser] if browser else browser_candidates()):
         try:
+            server.write_log(f"opening the window with {exe}")
             args = [exe, f"--app={url}", f"--user-data-dir={profile_dir()}",
                     f"--window-size={size[0]},{size[1]}", "--no-first-run",
                     "--no-default-browser-check", "--disable-features=Translate,msEdgeSidebarV2"]
@@ -103,6 +141,8 @@ def open_window(url: str, browser: Optional[str] = None, size=(1180, 780)) -> bo
             return True
         except OSError:
             continue
+    say("Edge or Chrome was not found, so the page is opened in your default browser instead.")
+    server.write_log("no Edge/Chrome found; fell back to the default browser")
     try:
         return bool(webbrowser.open(url))
     except Exception:
@@ -115,6 +155,7 @@ def parse(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--model", default="M9282", help="model number of the pretend iPod (default M9282)")
     p.add_argument("--classic", action="store_true", help="open the old plain window")
     p.add_argument("--no-window", action="store_true", help="only start the server and print the address")
+    p.add_argument("--browsers", action="store_true", help="show which browser would be used for the window")
     p.add_argument("--browser", help="path of the browser to use for the window")
     p.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
@@ -130,6 +171,15 @@ def main(argv: Optional[List[str]] = None) -> int:
             alert("The classic window is not part of this build.")
             return 1
         app_classic.main()
+        return 0
+
+    if args.browsers:
+        found = browser_candidates()
+        say("Browsers that can show the app window (the first one is used):")
+        for path in found:
+            say("  " + path)
+        if not found:
+            say("  none found - the page would open in your default browser instead")
         return 0
 
     lock = None
