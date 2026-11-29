@@ -55,8 +55,9 @@
     return Math.floor(hr / 24) + ' days ' + (hr % 24) + ' hr';
   }
   function fmtBytes(b) {
+    // Same units as Windows Explorer and the iPod's own About screen: 1 GB = 1024 MB.
     var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0, v = b || 0;
-    while (v >= 1000 && i < u.length - 1) { v /= 1000; i++; }
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
     return (i >= 3 ? v.toFixed(1) : Math.round(v)) + ' ' + u[i];
   }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
@@ -146,15 +147,22 @@
           st.devices.map(function (d) { return h('option', { value: d.root, selected: d.root === st.root, text: d.label }); }));
         box.append(h('div', { class: 'device-switch' }, sel));
       }
-      var total = st.total || 1, music = Math.min(total, st.music_bytes), used = Math.max(0, total - st.free);
-      var other = Math.max(0, used - music);
-      box.append(h('div', { class: 'storage' },
-        h('div', { class: 'storage-bar', role: 'img', 'aria-label': fmtBytes(st.free) + ' free of ' + fmtBytes(total) },
-          h('i', { class: 'music', style: 'width:' + (music / total * 100).toFixed(2) + '%' }),
-          h('i', { class: 'other', style: 'width:' + (other / total * 100).toFixed(2) + '%' })),
+      var total = st.total || 1, free = Math.min(total, Math.max(0, st.free)), used = total - free;
+      var music = Math.min(used, st.music_bytes), other = used - music;       // the bar always adds up to what Windows reports
+      var pct = function (n) { return (n / total * 100).toFixed(2) + '%'; };
+      box.append(h('div', {
+        class: 'storage',
+        title: 'Free: ' + free.toLocaleString() + ' bytes\nUsed: ' + used.toLocaleString() + ' bytes\nTotal: ' + total.toLocaleString() + ' bytes\n(as reported by Windows for this drive)'
+      },
+        h('div', { class: 'storage-bar', role: 'img', 'aria-label': fmtBytes(free) + ' free of ' + fmtBytes(total) },
+          h('i', { class: 'music', style: 'width:' + pct(music) }),
+          h('i', { class: 'other', style: 'width:' + pct(other) })),
         h('div', { class: 'storage-text' },
-          h('span', null, h('b', { text: fmtBytes(st.free) }), ' free'),
-          h('span', { text: 'of ' + fmtBytes(total) }))));
+          h('span', null, h('b', { text: fmtBytes(free) }), ' free'),
+          h('span', { text: 'of ' + fmtBytes(total) })),
+        h('div', { class: 'storage-legend' },
+          h('span', null, h('i', { class: 'dot music' }), 'Music ' + fmtBytes(music)),
+          h('span', null, h('i', { class: 'dot other' }), 'Other ' + fmtBytes(other)))));
     } else {
       box.append(
         h('div', { class: 'device-name', text: st.state === 'problem' ? 'iPod found' : 'No iPod' }),
@@ -736,7 +744,10 @@
     var bar = h('div', { class: 'progress' + (o.indeterminate ? ' indeterminate' : '') }, h('i', { style: 'width:' + (o.pct || 0) + '%' }));
     s.append(
       h('div', { class: 'row1' }, h('div', { class: 'what', text: o.what }), h('div', { class: 'of', text: o.of || '' })),
-      h('div', { class: 'label', text: o.label || '' }), bar,
+      h('div', { class: 'label', text: o.label || '' }),
+      o.detail ? h('div', { class: 'detail', text: o.detail }) : null,
+      bar,
+      o.warn ? h('div', { class: 'warn', text: o.warn }) : null,
       o.cancel ? h('div', { class: 'foot' }, h('button', { class: 'btn', text: 'Cancel', onclick: o.cancel })) : null);
     s.classList.add('on');
   }
@@ -782,9 +793,15 @@
       (function poll() {
         api('GET', 'job').then(function (j) {
           if (j.state === 'running') {
+            var frac = j.total ? Math.min(1, j.done / j.total) : 0;
+            var detail = j.stage === 'Copying' && j.total
+              ? 'Copying · ' + fmtBytes(j.done) + ' of ' + fmtBytes(j.total)
+              : j.stage;
             sheet({
-              what: 'Adding to ' + where, of: Math.min(j.i, j.n) + ' of ' + j.n, pct: j.n ? Math.max(0, (j.i - 1)) / j.n * 100 : 0,
-              label: j.label, cancel: cancel, indeterminate: !j.i
+              what: 'Adding to ' + where, of: Math.min(j.i, j.n) + ' of ' + j.n,
+              pct: j.n ? (Math.max(0, j.i - 1) + frac) / j.n * 100 : 0,
+              label: j.label, detail: detail, cancel: cancel, indeterminate: !j.i,
+              warn: j.idle > 20 ? 'The iPod has not answered for ' + Math.round(j.idle) + ' s. Old iPods can be slow; if this lasts more than a minute, unplug it, plug it back in and try again.' : null
             });
             setTimeout(poll, 300);
           } else resolve(j);

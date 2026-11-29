@@ -44,7 +44,10 @@ program).
 
 ## Using it
 
-* **The iPod** is shown top left with its model (read from the iPod itself), name and free space.
+* **The iPod** is shown top left with its model (read from the iPod itself), name and storage: free space,
+  total size and how much of it is music. Sizes are shown in the same units as File Explorer and the
+  iPod's own *About* screen (1 GB = 1024 MB), so a "20 GB" iPod shows about 18.6 GB. Hover the storage
+  bar for exact bytes; `python ipod_sync.py info` prints them too.
 * **Add songs**: drag song files or whole folders from File Explorer into the window, or copy them in
   Explorer and press **Ctrl+V**, or use **Add Songs**.
   * Drop them on a playlist in the sidebar and they go into that playlist.
@@ -104,6 +107,18 @@ songs in a row fail this way, puts everything back, and leaves your iPod exactly
 5. Check the disk: right-click the iPod drive > Properties > Tools > Check
    (or `chkdsk E: /f` in a Command Prompt, using your drive letter).
 6. The details of every crash are saved in `%LOCALAPPDATA%\iPodDropper\ipoddropper.log`.
+
+## A copy seems stuck
+
+The progress box shows which song is being copied, how many MB are through, and "Waiting for the iPod's
+disk" while the iPod confirms the write. If nothing moves for 20 seconds it says so. Old iPods can be
+slow, but if it stays like that for over a minute: close the window (it stops after the current song, or
+within a few seconds if the disk does not answer), unplug the iPod, plug it straight into the laptop and
+try again. Every step is written to `%LOCALAPPDATA%\iPodDropper\ipoddropper.log` with timings - please
+send the last lines of that file if it keeps happening.
+
+If it says *"already open"* but you see no window, the previous run is still closing: wait 15 seconds, or
+end `python` / `iPodDropper` in Task Manager.
 
 ## Safety net
 

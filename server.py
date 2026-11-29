@@ -103,11 +103,15 @@ class Job:
         self.result: Optional[dict] = None
         self.error: Optional[str] = None
         self.cancel = threading.Event()
+        self.stage = ""                       # what is happening inside the current file
+        self.done = self.total = 0            # bytes copied / size of the current file
+        self.touched = time.time()            # last sign of life
 
     def to_dict(self) -> dict:
         return {"id": self.number, "state": self.state, "i": self.i, "n": self.n,
                 "label": self.label, "log": self.log[-200:], "result": self.result,
-                "error": self.error}
+                "error": self.error, "stage": self.stage, "done": self.done, "total": self.total,
+                "idle": round(time.time() - self.touched, 1)}
 
 
 class Core:
@@ -356,13 +360,19 @@ class Core:
     def _run_import(self, job: Job, ipod, paths, ids, playlist, new_playlist) -> None:
         def progress(i, n, label):
             job.i, job.n, job.label = i, n, label
+            job.stage, job.done, job.total, job.touched = "", 0, 0, time.time()
 
         def log(level, text):
             job.log.append({"level": level, "text": text})
+            write_log(f"import {job.number} [{level}] {text}")      # so a stall can be diagnosed afterwards
 
+        def activity(stage, done, total):
+            job.stage, job.done, job.total, job.touched = stage, done, total, time.time()
+
+        write_log(f"import {job.number} started: {len(paths)} file(s)")
         try:
             res = ipod_sync.add_songs(ipod, paths, progress=progress, log=log, cancel=job.cancel,
-                                      playlist=playlist, new_playlist=new_playlist)
+                                      playlist=playlist, new_playlist=new_playlist, activity=activity)
             job.result = {
                 "added": len(res.added), "skipped": len(res.skipped), "ignored": len(res.ignored),
                 "failed": [{"name": os.path.basename(p), "why": why} for p, why in res.failed],

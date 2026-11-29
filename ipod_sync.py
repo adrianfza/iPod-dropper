@@ -435,7 +435,7 @@ class Result:
     playlist_id: Optional[int] = None  # the playlist they went into (also when it was just created)
 
 
-def _copy_to_ipod(src: str, dest: str, expected_size: int) -> None:
+def _copy_to_ipod(src: str, dest: str, expected_size: int, on_bytes=None) -> None:
     """Copy *src* onto the iPod and make sure it is really there.
 
     Raises SongError when the *song file* can't be read or the iPod is full, and
@@ -447,6 +447,7 @@ def _copy_to_ipod(src: str, dest: str, expected_size: int) -> None:
         fin = open(src, "rb")
     except OSError as e:
         raise SongError(f"cannot read the file ({os_error_text(e)})") from e
+    done = 0
     with fin:
         try:
             with open(dest, "wb") as fout:
@@ -458,6 +459,11 @@ def _copy_to_ipod(src: str, dest: str, expected_size: int) -> None:
                     if not block:
                         break
                     fout.write(block)
+                    done += len(block)
+                    if on_bytes:
+                        on_bytes(done, False)
+                if on_bytes:
+                    on_bytes(done, True)              # now waiting for the iPod's disk to confirm
                 fout.flush()
                 os.fsync(fout.fileno())
             if os.path.getsize(dest) != expected_size:
@@ -576,18 +582,22 @@ def add_songs(ipod: IPod, paths: Iterable[str],
               log: Optional[Callable[[str, str], None]] = None,
               cancel: Optional[threading.Event] = None,
               playlist: Optional[int] = None,
-              new_playlist: Optional[str] = None) -> Result:
+              new_playlist: Optional[str] = None,
+              activity: Optional[Callable[[str, int, int], None]] = None) -> Result:
     """Copy songs onto the iPod and register them.  Returns what happened.
 
     progress(i, total, label) is called before each file; log(level, text) with
     level in {"ok", "skip", "error", "info"}.  With *playlist* (a playlist id) every song
     that is on the iPod afterwards - new ones and ones that were already there - is also
     put into that playlist, in one atomic database update.  *new_playlist* does the same
-    for a playlist that is created (with that name) in that same update.
+    for a playlist that is created (with that name) in that same update.  activity(text, done,
+    total) says what is happening right now inside the current file (reading, converting,
+    copying n of m bytes, waiting for the disk, saving the list) - for a live progress display.
     """
     result = Result()
     say = log or (lambda level, text: None)
     tick = progress or (lambda i, n, label: None)
+    doing = activity or (lambda text, done, total: None)
 
     files, ignored = expand_inputs(paths)
     result.ignored = ignored
@@ -627,6 +637,7 @@ def add_songs(ipod: IPod, paths: Iterable[str],
             tick(i, total, name)
             temp_converted = None
             try:
+                doing("Reading", 0, 0)
                 reason = needs_conversion(src)
                 use = src
                 if reason:
@@ -636,6 +647,7 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                         raise SongError(f"{reason}, and ffmpeg was not found to convert it "
                                         "(put ffmpeg.exe next to this program, or install ffmpeg)")
                     say("info", f"Converting {name} to MP3 ({reason})")
+                    doing("Converting to MP3", 0, 0)
                     use = temp_converted = convert_to_mp3(src, workdir, ffmpeg)
                 song = read_song(use, tag_source=src if temp_converted else None,
                                  fallback_title=os.path.splitext(name)[0])
@@ -662,10 +674,16 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                 ext = os.path.splitext(use)[1].lower()
                 dest, ipod_path = _pick_destination(ipod, ext)
                 copied.append(dest)               # from here on a rollback must remove it
+                def on_bytes(done_bytes, flushing, _size=size):
+                    doing("Waiting for the iPod's disk" if flushing else "Copying", done_bytes, _size)
+
+                say("info", f"{name}: copying {size / 1e6:.1f} MB to {os.path.basename(os.path.dirname(dest))}")
+                started = time.time()
                 try:
                     for attempt in (1, 2):        # one retry: USB hiccups do happen
                         try:
-                            _copy_to_ipod(use, dest, size)
+                            _copy_to_ipod(use, dest, size, on_bytes)
+                            say("info", f"{name}: copied in {time.time() - started:.1f} s")
                             break
                         except DeviceIOError as e:
                             if attempt == 2:
@@ -710,6 +728,7 @@ def add_songs(ipod: IPod, paths: Iterable[str],
                         pass
 
         if new_tracks or ((playlist is not None or new_playlist) and refs):
+            doing("Saving the song list on the iPod", 0, 0)
             try:
                 new_ids = db.add_tracks(new_tracks) if new_tracks else []
                 ids = [new_ids[n] if kind == "new" else n for kind, n in refs]
@@ -869,7 +888,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"iPod:       {ipod.label}")
             print(f"Songs:      {len(db)}")
             print(f"DB version: {db.version:#x}")
-            print(f"Free space: {ipod.free_bytes() / 1e9:.2f} GB")
+            total, free = ipod.usage()
+            print(f"Disk:       {total:,} bytes total, {free:,} bytes free (what Windows reports for {ipod.root})")
+            print(f"            = {total / 1024 ** 3:.2f} GB total, {free / 1024 ** 3:.2f} GB free "
+                  "(1 GB = 1024 MB, like File Explorer)")
+            print(f"Music:      {sum(t.size for t in db.tracks) / 1024 ** 3:.2f} GB listed in the database")
             return 0
         res = add_songs(ipod, args.paths,
                         progress=lambda i, n, label: print(f"[{i}/{n}] {label}", flush=True),

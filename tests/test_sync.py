@@ -201,10 +201,10 @@ class EndToEnd(unittest.TestCase):
     def test_dying_ipod_after_some_songs_rolls_those_back_too(self):
         real, calls = ipod_sync._copy_to_ipod, {"n": 0}
 
-        def copy(src, dest, size):
+        def copy(src, dest, size, on_bytes=None):
             calls["n"] += 1
             if calls["n"] <= 3:
-                return real(src, dest, size)                         # 3 songs make it...
+                return real(src, dest, size, on_bytes)               # 3 songs make it...
             raise ipod_sync.DeviceIOError("writing to the iPod failed (Windows error 1117)")
 
         with mock.patch.object(ipod_sync, "_RETRY_PAUSE", 0), \
@@ -455,6 +455,23 @@ class EndToEnd(unittest.TestCase):
         tracks, _ = base.libgpod_dump(self.mp)
         self.assertEqual(len(tracks), 4 + len(res.added))
         self.assertEqual(len(self.music_files()), len(res.added))
+
+    def test_activity_reports_what_is_happening_inside_a_file(self):
+        events = []
+        res = add_songs(self.ipod, [self.src], activity=lambda text, done, total: events.append((text, done, total)))
+        self.assertEqual(len(res.added), self.expected)
+        stages = [e[0] for e in events]
+        for wanted in ("Reading", "Copying", "Waiting for the iPod's disk", "Saving the song list on the iPod"):
+            self.assertIn(wanted, stages)
+        copying = [(d, t) for text, d, t in events if text == "Copying"]
+        self.assertTrue(all(0 < d <= t for d, t in copying))          # bytes grow up to the file's size
+        self.assertEqual(stages[-1], "Saving the song list on the iPod")
+
+    def test_a_broken_activity_display_cannot_break_the_copy_or_log_timing(self):
+        lines = []
+        res = add_songs(self.ipod, [self.src], log=lambda level, text: lines.append(text))
+        self.assertEqual(len(res.added), self.expected)
+        self.assertTrue(any("copied in" in t for t in lines), "each copy is timed in the log")
 
     def test_cancel_before_anything_changes_nothing(self):
         cancel = threading.Event()

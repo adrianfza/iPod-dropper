@@ -1,6 +1,8 @@
 # Changelog
 
 ## 2.0.0
+* Storage is shown in Windows' units (1 GB = 1024 MB, like File Explorer and the iPod's About screen), with a Music / Other breakdown; the bar always adds up to the drive.
+* Live copy progress (MB copied, "waiting for the iPod's disk"), a warning when the iPod stops answering, timings in the log, and the program quits within seconds after the window closes even if a copy is stuck.
 * It is a real application window (pywebview + Windows' built-in web view): own title bar, taskbar icon, no tabs, no browser. Nothing connects to the internet.
 * Fallback if that component is missing: an app-style Edge/Chrome window (found via the registry and fixed folders, also from Git Bash); never a plain browser tab. `--browsers` shows what was found.
 * App icon; `build_exe.bat` and the release workflow build `iPodDropper.exe` with it.

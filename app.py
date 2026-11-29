@@ -186,7 +186,7 @@ def run_native(webview, core, httpd, thread, url: str) -> bool:
         core.keep_alive = False
         return False
     # the window is gone: let a copy that is still finishing its current song write its database
-    end = time.time() + 120
+    end = time.time() + 12                    # (a stuck disk must not keep the program alive for minutes)
     while core.job_running and time.time() < end:
         time.sleep(0.2)
     httpd.shutdown()
@@ -232,7 +232,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.demo and not args.no_window:
         lock = single_instance()
         if lock is None:
-            alert(f"{APP_NAME} is already open.\nLook for its window (or in the taskbar).")
+            alert(f"{APP_NAME} is already open - or still closing.\n\n"
+                  "Look for its window in the taskbar. If there is none, wait about 15 seconds and "
+                  "start it again. (Still stuck? End \"python\" or \"iPodDropper\" in Task Manager.)")
             return 1
 
     demo = None

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -144,6 +145,33 @@ class UiCase(unittest.TestCase):
         self.assertEqual(names, ["Songs", "Road Trip", "Workout", "Sunday Morning"])
         self.assertEqual(p.locator(".nav-item.active .name").inner_text(), "Songs")
         self.assertIn("30 songs", p.locator(".subtitle").inner_text())
+
+    def test_storage_matches_what_windows_reports(self):
+        p = self.open()
+        st = self.core.status()
+        gib = lambda n: f"{n / 1024 ** 3:.1f} GB"                 # Explorer's units: 1 GB = 1024 MB
+        self.assertEqual(p.locator(".storage-text b").text_content(), gib(st["free"]))
+        self.assertEqual(p.locator(".storage-text span").nth(1).text_content(), "of " + gib(st["total"]))
+        legend = p.locator(".storage-legend").text_content()
+        used = st["total"] - st["free"]
+        music = min(used, st["music_bytes"])
+        self.assertIn("Music " + (gib(music) if music >= 1024 ** 3 else f"{round(music / 1024 ** 2)} MB"), legend)
+        self.assertIn("Other", legend)
+        # the three parts of the bar always add up to the whole drive
+        widths = p.evaluate("[...document.querySelectorAll('.storage-bar i')].map(e => parseFloat(e.style.width))")
+        free_pct = st["free"] / st["total"] * 100
+        self.assertAlmostEqual(sum(widths) + free_pct, 100.0, delta=0.05)
+
+    def test_storage_bar_never_claims_more_music_than_the_disk_holds(self):
+        self.core._stop.set()                                           # stop the poller so it cannot undo the change below
+        self.core._poll_wake.set()
+        time.sleep(0.3)
+        st = self.core.status()
+        self.core._snapshot["music_bytes"] = st["total"] * 2            # a database listing more than fits
+        p = self.open()
+        widths = p.evaluate("[...document.querySelectorAll('.storage-bar i')].map(e => parseFloat(e.style.width))")
+        self.assertAlmostEqual(sum(widths) + st["free"] / st["total"] * 100, 100.0, delta=0.05)
+        self.assertEqual(p.locator(".storage-text b").text_content(), f"{st['free'] / 1024 ** 3:.1f} GB")
 
     def test_other_models_get_their_own_picture(self):
         self.demo.close()
@@ -460,6 +488,31 @@ class UiCase(unittest.TestCase):
         p.wait_for_selector(".toast")
         self.assertIn("No songs to add", p.locator(".toast").inner_text())
         self.assertEqual(len(self.dump()[0]), 30)
+
+    def test_a_slow_ipod_shows_live_progress_and_then_a_warning(self):
+        import ipod_sync
+        gate = threading.Event()
+        real = ipod_sync._copy_to_ipod
+
+        def slow_copy(src, dest, expected, on_bytes=None):
+            if on_bytes:
+                on_bytes(2 * 1024 * 1024, False)          # 2 MB through, then the disk "stalls"
+            gate.wait(20)
+            return real(src, dest, expected, on_bytes)
+
+        p = self.open()
+        with unittest.mock.patch.object(ipod_sync, "_copy_to_ipod", slow_copy):
+            p.set_input_files("#pick-files", [self.song(title="Slow One")])
+            wait_for(lambda: p.locator("#sheet .detail").count() == 1 and "Copying" in p.locator("#sheet .detail").text_content(),
+                     what="live copy progress")
+            self.assertIn("2 MB of", p.locator("#sheet .detail").text_content())
+            self.assertEqual(p.locator("#sheet .warn").count(), 0)
+            self.core.job.touched -= 30                    # pretend nothing has moved for 30 s
+            wait_for(lambda: p.locator("#sheet .warn").count() == 1, what="the stall warning")
+            self.assertIn("has not answered", p.locator("#sheet .warn").text_content())
+            gate.set()
+            wait_for(lambda: len(self.dump()[0]) == 31, what="the song to arrive once the disk answers")
+        wait_for(lambda: p.locator("#sheet.on").count() == 0)
 
     def test_a_broken_file_is_reported_and_the_good_song_still_goes_in(self):
         p = self.open()

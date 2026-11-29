@@ -366,6 +366,14 @@ class ServerCase(unittest.TestCase):
         core.job = server.Job(1)
         self.assertFalse(core.should_exit())                              # never quit mid-copy
 
+    def test_job_reports_live_activity_and_idle_time(self):
+        job = server.Job(1)
+        job.stage, job.done, job.total = "Copying", 1048576, 5242880
+        job.touched -= 42
+        d = job.to_dict()
+        self.assertEqual((d["stage"], d["done"], d["total"]), ("Copying", 1048576, 5242880))
+        self.assertGreaterEqual(d["idle"], 42)
+
     def test_a_native_window_owns_the_lifetime(self):
         core = self.core
         core.keep_alive = True
