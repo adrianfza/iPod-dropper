@@ -8,7 +8,9 @@ REM files can be converted to MP3 automatically (MP3, M4A and WAV never need it)
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt pyinstaller || goto :error
 python -m PyInstaller --noconfirm --onefile --windowed --name iPodDropper ^
-    --collect-all tkinterdnd2 app.py || goto :error
+    --add-data "web;web" ^
+    --exclude-module tkinter --exclude-module app_classic ^
+    app.py || goto :error
 
 echo.
 echo Done. Your program is dist\iPodDropper.exe

@@ -8,17 +8,21 @@ output is tested against libgpod itself (see tests/).
 Scope (on purpose):
   * click-wheel iPods whose database is not signed (iPod 4th gen, Photo,
     Mini, 5th gen ...).  Signed databases (nano 3G+/classic/touch) are refused.
-  * adding tracks.  Removing / editing tracks is not implemented.
+  * adding tracks, and creating / renaming / deleting / re-ordering playlists and
+    changing what is in them.  Removing / editing tracks is not implemented.
 """
 from __future__ import annotations
 
+import base64
 import functools
 import random
 import struct
+import time
 import unicodedata
+import zlib
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Iterable, List, Optional
 
 MAC_EPOCH = 2082844800          # seconds between 1904-01-01 and 1970-01-01
 FIRST_IPOD_ID = 52              # libgpod starts numbering tracks here
@@ -30,6 +34,7 @@ MH_ALBUMARTIST = 22
 MH_SORT_ARTIST, MH_SORT_TITLE, MH_SORT_ALBUM = 23, 27, 28
 MH_SORT_ALBUMARTIST, MH_SORT_COMPOSER = 29, 30
 MH_INDEX, MH_JUMPTABLE, MH_PLAYLIST_POS = 52, 53, 100
+MH_PLAYLIST_PREFS = 100          # same number, but as a playlist's own (header-level) mhod
 MH_ALBUM_ALBUM, MH_ALBUM_ARTIST, MH_ALBUM_SORT_ARTIST, MH_ARTIST_NAME = 200, 201, 202, 300
 
 # mhods that hold a UTF-16 / UTF-8 string in the standard layout
@@ -157,6 +162,10 @@ class TrackInfo:
     artist_id: int
     composer_id: int
     strings: Dict[int, str] = field(default_factory=dict)
+    size: int = 0              # bytes
+    length_ms: int = 0
+    year: int = 0
+    bitrate: int = 0           # kbit/s
 
     @property
     def title(self): return self.strings.get(MH_TITLE, "")
@@ -182,7 +191,8 @@ def _parse_mhit(chunk: bytes) -> TrackInfo:
     t = TrackInfo(id=_u32(chunk, 16), dbid=_u64(chunk, 0x70), header_len=hlen,
                   track_nr=_u32(chunk, 0x2C), cd_nr=_u32(chunk, 0x5C),
                   mediatype=opt32(0xD0), album_id=opt32(0x120),
-                  artist_id=opt32(0x1E0), composer_id=opt32(0x1F4))
+                  artist_id=opt32(0x1E0), composer_id=opt32(0x1F4),
+                  size=opt32(0x24), length_ms=opt32(0x28), year=opt32(0x34), bitrate=opt32(0x38))
     pos = hlen
     for _ in range(nmhod):
         mtype, text, total = _read_mhod(chunk, pos)
@@ -466,6 +476,177 @@ def _mk_mhip(track_id: int, position: int, separate_mhod: bool) -> bytes:
     return bytes(w.b) + pos_mhod
 
 
+# --------------------------------------------------------------------------
+# playlists (mhyp) - reading and rebuilding
+# --------------------------------------------------------------------------
+# libgpod writes every playlist with a 648-byte "playlist preferences" mhod (type 100)
+# right behind the title.  Normally we copy the one from the master playlist; this is
+# libgpod's default (zlib+base64), used only if the master has none.
+_DEFAULT_PLAYLIST_PREFS = zlib.decompress(base64.b64decode(
+    "eNrLzchPkWBgYOhgYmBIYcANWhgYGViBNCcQMwMxI4MQijwTwwkUPi+DDQqfhaEWhc+Mxu"
+    "dAs10cyGdE4oswBKDwRYH6GRlGwXABAFjMB0w="))
+_MHYP_HEADER_LEN = 108          # libgpod's playlist header size
+_MHYP_MIN_HEADER = 0x2C         # type, timestamp, id, string count, podcast flag
+_MHOD_SPL_PREF, _MHOD_SPL_RULES = 50, 51
+
+
+@dataclass
+class PlaylistInfo:
+    id: int                      # unsigned 64-bit playlist id
+    name: str
+    is_master: bool
+    is_smart: bool               # has smart-playlist rules (mhod 50/51): members are rule-driven
+    is_podcasts: bool            # podcast flag in the header (best effort)
+    track_ids: List[int] = field(default_factory=list)
+
+
+def _is_master_item(item: bytes) -> bool:
+    return item[:4] == b"mhyp" and len(item) > 20 and item[20] == 1
+
+
+def _pid_of(item: bytes) -> int:
+    return _u64(item, 28) if _u32(item, 4) >= 36 and len(item) >= 36 else 0
+
+
+def _split_playlist(item: bytes):
+    """Take an mhyp apart -> (header bytes, [header-level mhod chunks],
+    [member units: an mhip plus its position mhod], separate?).
+
+    *separate* tells whether the position mhod of a member is its own chunk behind the
+    mhip (True) or counted inside the mhip's total length (False, what libgpod writes)."""
+    if item[:4] != b"mhyp":
+        raise CorruptDatabase("expected a playlist (mhyp)")
+    hlen, nmhod, nmhip = _u32(item, 4), _u32(item, 12), _u32(item, 16)
+    if hlen < _MHYP_MIN_HEADER or hlen > len(item):
+        raise CorruptDatabase(f"playlist header length {hlen} is implausible")
+    pos, mhods = hlen, []
+    for _ in range(nmhod):
+        if item[pos:pos + 4] != b"mhod":
+            raise CorruptDatabase(f"expected mhod in playlist at {pos:#x}")
+        total = _chunk_len(item, pos, "playlist mhod")
+        mhods.append(item[pos:pos + total])
+        pos += total
+    units: List[bytes] = []
+    separate = False
+    while pos < len(item):
+        tag, total = item[pos:pos + 4], _chunk_len(item, pos, "playlist item")
+        chunk = item[pos:pos + total]
+        if tag == b"mhip":
+            if _u32(chunk, 4) < 28:
+                raise CorruptDatabase("playlist member header is too short")
+            if not units:
+                separate = total == _u32(chunk, 4)
+            units.append(chunk)
+        elif tag == b"mhod" and units and separate:
+            units[-1] += chunk
+        else:
+            raise CorruptDatabase(f"unexpected {tag!r} inside a playlist")
+        pos += total
+    if len(units) != nmhip:
+        raise CorruptDatabase(f"playlist says {nmhip} items but holds {len(units)}")
+    return item[:hlen], mhods, units, separate
+
+
+def _unit_track_id(unit: bytes) -> int:
+    return _u32(unit, 24)
+
+
+def _unit_is_group(unit: bytes) -> bool:
+    return _u32(unit, 16) == 0x100         # podcast group header, not a song
+
+
+def _set_unit_position(unit: bytes, pos: int) -> bytes:
+    """Return *unit* with its position mhod (type 100) set to *pos* (unchanged if equal)."""
+    off = _u32(unit, 4)                   # the position mhod follows the 76-byte mhip header
+    if off + 28 <= len(unit) and unit[off:off + 4] == b"mhod" and _u32(unit, off + 12) == MH_PLAYLIST_POS:
+        if _u32(unit, off + 24) != pos:
+            b = bytearray(unit)
+            _put32(b, off + 24, pos)
+            return bytes(b)
+    return unit
+
+
+def _assemble_playlist(head: bytes, mhods: List[bytes], units: List[bytes]) -> bytes:
+    h = bytearray(head)
+    _put32(h, 12, len(mhods))
+    _put32(h, 16, len(units))
+    out = bytes(h) + b"".join(mhods) + b"".join(units)
+    return out[:8] + _p32(len(out)) + out[12:]
+
+
+def _playlist_info(item: bytes) -> PlaylistInfo:
+    head, mhods, units, _sep = _split_playlist(item)
+    name, smart = "", False
+    for m in mhods:
+        mtype, text, _total = _read_mhod(m, 0)
+        if mtype == MH_TITLE and text is not None and not name:
+            name = text
+        elif mtype in (_MHOD_SPL_PREF, _MHOD_SPL_RULES):
+            smart = True
+    return PlaylistInfo(id=_pid_of(item), name=name, is_master=_is_master_item(item),
+                        is_smart=smart,
+                        is_podcasts=len(head) >= 44 and _u16(head, 42) != 0,
+                        track_ids=[_unit_track_id(u) for u in units if not _unit_is_group(u)])
+
+
+def _rebuild_playlist_members(item: bytes, ids: List[int], default_separate: bool) -> bytes:
+    """*item* with exactly the members *ids*, in that order.  Existing member chunks are
+    kept (only their position changes); new members are built from scratch."""
+    head, mhods, units, separate = _split_playlist(item)
+    if not units:
+        separate = default_separate
+    pool: Dict[int, List[bytes]] = {}
+    for u in units:
+        pool.setdefault(_unit_track_id(u), []).append(u)
+    out = []
+    for pos, tid in enumerate(ids):
+        same = pool.get(tid)
+        unit = same.pop(0) if same else _mk_mhip(tid, pos, separate)
+        out.append(_set_unit_position(unit, pos))
+    h = bytearray(head)
+    if len(h) >= 48:
+        _put32(h, 44, 1)                  # sort order: "manual" - the stored order is the play order
+    return _assemble_playlist(bytes(h), mhods, out)
+
+
+def _rename_playlist_item(item: bytes, name: str) -> bytes:
+    head, mhods, units, _sep = _split_playlist(item)
+    new_title = _mk_string_mhod(MH_TITLE, name)
+    for i, m in enumerate(mhods):
+        if _u32(m, 12) == MH_TITLE:
+            mhods[i] = new_title
+            break
+    else:
+        mhods.insert(0, new_title)
+    return _assemble_playlist(head, mhods, units)
+
+
+def _new_playlist_item(pid: int, name: str, mac_ts: int, ids: List[int], *, header_len: int,
+                       prefs: Optional[bytes], separate: bool) -> bytes:
+    """A user playlist exactly as libgpod writes one (header cut/padded to *header_len*)."""
+    w = _W()
+    w.raw(b"mhyp"); w.u32(_MHYP_HEADER_LEN); w.u32(0)          # total patched below
+    w.u32(0); w.u32(0)                                          # mhod / mhip counts (patched)
+    w.u32(0)                                                    # type 0 = normal, flags 0
+    w.u32(mac_ts); w.u64(pid)
+    w.u32(0)
+    w.u16(1); w.u16(0)                                          # one string mhod; not podcasts
+    w.u32(1)                                                    # sort order: manual
+    w.z32(15)
+    w.at(_MHYP_HEADER_LEN)
+    head = bytes(w.b)
+    if header_len < _MHYP_HEADER_LEN:
+        head = head[:max(header_len, _MHYP_MIN_HEADER)]
+    elif header_len > _MHYP_HEADER_LEN:
+        head = head + b"\0" * (header_len - _MHYP_HEADER_LEN)
+    head = head[:4] + _p32(len(head)) + head[8:]
+    mhods = [_mk_string_mhod(MH_TITLE, name)]
+    if prefs:
+        mhods.append(prefs)
+    units = [_mk_mhip(tid, i, separate) for i, tid in enumerate(ids)]
+    return _assemble_playlist(head, mhods, units)
+
+
 def _extend_master_playlist(mhyp: bytes, new_ids: List[int],
                             by_id: Dict[int, TrackInfo], *, add_index: bool,
                             collate) -> bytes:
@@ -567,7 +748,8 @@ class _Section:
 
 class ITunesDB:
     def __init__(self, data: bytes):
-        self._dup_keys = None
+        self._dup_ids: Optional[Dict[tuple, int]] = None
+        self._pl_cache: Optional[List[PlaylistInfo]] = None
         self._parse(bytes(data))
 
     @classmethod
@@ -660,9 +842,16 @@ class ITunesDB:
         return (title.strip().lower(), artist.strip().lower(), album.strip().lower())
 
     def has_duplicate(self, title: str, artist: str, album: str) -> bool:
-        if self._dup_keys is None:
-            self._dup_keys = {self._dup_key(t.title, t.artist, t.album) for t in self.tracks}
-        return self._dup_key(title, artist, album) in self._dup_keys
+        return self.find_duplicate(title, artist, album) is not None
+
+    def find_duplicate(self, title: str, artist: str, album: str) -> Optional[int]:
+        """Track id of a song with the same title + artist + album, or None."""
+        if self._dup_ids is None:
+            ids: Dict[tuple, int] = {}
+            for t in self.tracks:
+                ids.setdefault(self._dup_key(t.title, t.artist, t.album), t.id)
+            self._dup_ids = ids
+        return self._dup_ids.get(self._dup_key(title, artist, album))
 
     def _header_len_for_new_tracks(self) -> int:
         if self.tracks:
@@ -777,8 +966,184 @@ class ITunesDB:
             sec8.items, sec8.dirty = sec8.items + new_artists, True
 
         self.tracks = self.tracks + new_infos
-        self._dup_keys = None
+        self._dup_ids = None
+        self._pl_cache = None
         return new_ids
+
+    # ---- playlists --------------------------------------------------------
+    def _pl_sections(self) -> List[_Section]:
+        """The sections that hold playlists and that we can edit (2, then the legacy copy 3)."""
+        return [s for s in (self._section(2), self._section(3)) if s is not None and s.structured]
+
+    @property
+    def playlists(self) -> List[PlaylistInfo]:
+        """Every playlist, in iPod menu order (the master playlist first)."""
+        if self._pl_cache is None:
+            out: List[PlaylistInfo] = []
+            seen = set()
+            for sec in self._pl_sections():          # section 2 first; 3 only adds what 2 lacks
+                for item in sec.items:
+                    if item[:4] != b"mhyp":
+                        continue
+                    info = _playlist_info(item)
+                    if info.id not in seen:
+                        seen.add(info.id)
+                        out.append(info)
+            self._pl_cache = out
+        return list(self._pl_cache)
+
+    def playlist(self, pid: int) -> PlaylistInfo:
+        for p in self.playlists:
+            if p.id == pid:
+                return p
+        raise KeyError(pid)
+
+    def _edit_playlist(self, pid: int, fn) -> None:
+        """Apply fn(item) -> new bytes (or None to delete) to *pid* in every playlist section.
+        All-or-nothing: nothing is changed if *fn* raises."""
+        pending, found = [], False
+        for sec in self._pl_sections():
+            items, changed = [], False
+            for item in sec.items:
+                if item[:4] == b"mhyp" and _pid_of(item) == pid:
+                    found = changed = True
+                    new = fn(item)
+                    if new is not None:
+                        items.append(new)
+                else:
+                    items.append(item)
+            if changed:
+                pending.append((sec, items))
+        if not found:
+            raise KeyError(pid)
+        for sec, items in pending:
+            sec.items, sec.dirty = items, True
+        self._pl_cache = None
+
+    def _master_item(self) -> Optional[bytes]:
+        for sec in self._pl_sections():
+            for item in sec.items:
+                if _is_master_item(item):
+                    return item
+        return None
+
+    def _check_known(self, ids: List[int], already: Iterable[int] = ()) -> None:
+        known = {t.id for t in self.tracks} | set(already)
+        bad = [i for i in ids if i not in known]
+        if bad:
+            raise ValueError("unknown track id(s): " + ", ".join(map(str, bad[:5])))
+
+    def _mhips_are_separate(self) -> bool:
+        """Does this database store member position mhods as separate chunks?"""
+        item = self._master_item()
+        if item is not None:
+            try:
+                return _split_playlist(item)[3]
+            except CorruptDatabase:
+                pass
+        return False
+
+    def _editable_members(self, pid: int) -> PlaylistInfo:
+        info = self.playlist(pid)
+        if info.is_master:
+            raise ValueError("the master playlist lists every song on the iPod (it follows add_tracks)")
+        if info.is_smart:
+            raise ValueError("smart playlists are filled by rules, their songs can't be set by hand")
+        if info.is_podcasts:
+            raise ValueError("podcast playlists can't be edited")
+        return info
+
+    def create_playlist(self, name: str, track_ids=(), *, timestamp: Optional[int] = None) -> int:
+        """Add a new playlist (after the existing ones) and return its id."""
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("a playlist needs a name")
+        ids = [int(i) for i in track_ids]
+        self._check_known(ids)
+        master = self._master_item()
+        if master is None:
+            raise CorruptDatabase("no master playlist in the database")
+        _head, mhods, _units, separate = _split_playlist(master)
+        prefs = next((m for m in mhods if _u32(m, 12) == MH_PLAYLIST_PREFS), _DEFAULT_PLAYLIST_PREFS)
+        rng = random.SystemRandom()
+        used = {_pid_of(i) for s in self._pl_sections() for i in s.items if i[:4] == b"mhyp"}
+        sec5 = self._section(5)
+        if sec5 is not None and sec5.structured:
+            used |= {_pid_of(i) for i in sec5.items if i[:4] == b"mhyp"}
+        pid = rng.getrandbits(64)
+        while pid == 0 or pid in used:
+            pid = rng.getrandbits(64)
+        unix = int(time.time()) if timestamp is None else int(timestamp)
+        item = _new_playlist_item(pid, name, _mac(unix, local_utc_offset(unix)), ids,
+                                  header_len=_u32(master, 4), prefs=prefs, separate=separate)
+        for sec in self._pl_sections():
+            sec.items, sec.dirty = sec.items + [item], True
+        self._pl_cache = None
+        return pid
+
+    def rename_playlist(self, pid: int, name: str) -> None:
+        name = (name or "").strip()
+        if not name:
+            raise ValueError("a playlist needs a name")
+        if self.playlist(pid).is_master:
+            raise ValueError("the master playlist can't be renamed")
+        self._edit_playlist(pid, lambda item: _rename_playlist_item(item, name))
+
+    def delete_playlist(self, pid: int) -> None:
+        if self.playlist(pid).is_master:
+            raise ValueError("the master playlist can't be deleted")
+        self._edit_playlist(pid, lambda item: None)
+
+    def set_playlist_tracks(self, pid: int, track_ids) -> None:
+        """Replace what is in a playlist (add, remove and re-order in one go)."""
+        info = self._editable_members(pid)
+        ids = [int(i) for i in track_ids]
+        self._check_known(ids, info.track_ids)
+        sep = self._mhips_are_separate()
+        self._edit_playlist(pid, lambda item: _rebuild_playlist_members(item, ids, sep))
+
+    def add_to_playlist(self, pid: int, track_ids, *, allow_duplicates: bool = False) -> int:
+        """Append songs to a playlist; returns how many were added."""
+        info = self._editable_members(pid)
+        have = set(info.track_ids)
+        new: List[int] = []
+        for tid in (int(i) for i in track_ids):
+            if not allow_duplicates and tid in have:
+                continue
+            have.add(tid)
+            new.append(tid)
+        if new:
+            self._check_known(new)
+            self.set_playlist_tracks(pid, info.track_ids + new)
+        return len(new)
+
+    def move_playlist(self, pid: int, index: int) -> None:
+        """Put playlist *pid* at *index* among the user playlists (0 = first one shown;
+        out-of-range values are clamped).  The master playlist always keeps its place."""
+        if self.playlist(pid).is_master:
+            raise ValueError("the master playlist can't be moved")
+        secs = [s for s in self._pl_sections()
+                if any(i[:4] == b"mhyp" and _pid_of(i) == pid for i in s.items)]
+        order: List[int] = []
+        results = []
+        for n, sec in enumerate(secs):
+            items = list(sec.items)
+            slots = [i for i, it in enumerate(items) if not _is_master_item(it)]
+            user = [items[i] for i in slots]
+            if n == 0:                                   # the first section decides the order
+                k = next(j for j, it in enumerate(user) if _pid_of(it) == pid)
+                moved = user.pop(k)
+                user.insert(max(0, min(int(index), len(user))), moved)
+                order = [_pid_of(it) for it in user]
+            else:                                        # the others follow it
+                rank = {p: r for r, p in enumerate(order)}
+                user.sort(key=lambda it: rank.get(_pid_of(it), len(rank)))
+            for i, it in zip(slots, user):
+                items[i] = it
+            results.append((sec, items))
+        for sec, items in results:
+            sec.items, sec.dirty = items, True
+        self._pl_cache = None
 
     # ---- output -----------------------------------------------------------
     def to_bytes(self) -> bytes:

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>iPod Dropper</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="app" id="app">
+  <aside id="sidebar">
+    <div id="device"></div>
+    <nav id="nav" aria-label="Library and playlists"></nav>
+  </aside>
+  <main id="main"></main>
+</div>
+
+<div id="veil" aria-hidden="true"></div>
+<div id="sheet" role="status" aria-live="polite"></div>
+<div id="toasts" role="status" aria-live="polite"></div>
+<div id="menu" role="menu"></div>
+<div id="dialog" role="dialog" aria-modal="true"></div>
+<div id="lost"><div><h2>Lost contact with the app</h2><p>The iPod Dropper program was closed. Start it again to carry on.</p></div></div>
+
+<input id="pick-files" type="file" multiple hidden accept=".mp3,.m4a,.aac,.wav,.aif,.aiff,.flac,.ogg,.oga,.opus,.wma,.ape,.wv,.mp2,audio/*">
+<input id="pick-folder" type="file" webkitdirectory hidden>
+
+<script src="/art.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
