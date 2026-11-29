@@ -159,9 +159,9 @@ title + artist + album match.
   `python3 -I -m unittest discover -s tests` (and `xvfb-run -a python3 -m unittest discover -s tests -p test_gui.py`
   for the old window).
 
-### Releasing a new version
+     
 
-1. Change the number in `version.py`, add a section to `CHANGELOG.md`.
-2. Commit, then `git tag v2.1.0 && git push --tags`.
-3. GitHub Actions (`.github/workflows/release.yml`) builds `iPodDropper.exe` and attaches it to a Release.
-   `tests.yml` runs the whole test suite on every push.
+
+
+
+
