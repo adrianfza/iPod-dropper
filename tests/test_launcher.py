@@ -48,14 +48,13 @@ class BrowserChoice(unittest.TestCase):
         with mock.patch.object(app, "_windows_registry_path", lambda exe: odd if exe == "msedge.exe" else None):
             self.assertEqual(app.browser_candidates(), [odd])
 
-    def test_nothing_found_means_the_default_browser_is_used(self):
+    def test_nothing_found_means_no_window_and_never_a_browser_tab(self):
         for p in pretend_windows(set()):
             p.start()
             self.addCleanup(p.stop)
-        with mock.patch.object(app.webbrowser, "open", return_value=True) as opened, \
-                mock.patch.object(app.server, "write_log"), mock.patch.object(app, "say"):
-            self.assertTrue(app.open_window("http://127.0.0.1:1/?t=x"))
-        opened.assert_called_once()
+        self.assertFalse(hasattr(app, "webbrowser"))
+        with mock.patch.object(app.server, "write_log"):
+            self.assertFalse(app.open_window("http://127.0.0.1:1/?t=x"))
 
     def test_the_window_is_opened_as_an_app_with_its_own_profile(self):
         with mock.patch.object(app.subprocess, "Popen") as popen, mock.patch.object(app.server, "write_log"), \
@@ -79,6 +78,133 @@ class BrowserChoice(unittest.TestCase):
                 mock.patch.object(app, "profile_dir", return_value="/tmp/p"):
             self.assertTrue(app.open_window("http://x/"))
         self.assertEqual(calls, ["/first", "/second"])
+
+
+class FakeEvent:
+    def __init__(self):
+        self.handlers = []
+
+    def __iadd__(self, f):
+        self.handlers.append(f)
+        return self
+
+
+class FakeWindow:
+    def __init__(self, confirm=True):
+        self.events = mock.Mock(closing=FakeEvent())
+        self.confirm = confirm
+        self.asked = []
+
+    def create_confirmation_dialog(self, title, message):
+        self.asked.append(message)
+        return self.confirm
+
+
+class FakeWebview:
+    """Just enough of pywebview to run app.run_native."""
+
+    def __init__(self, confirm=True, fail=False, on_start=None):
+        self.window = FakeWindow(confirm)
+        self.fail, self.on_start = fail, on_start
+        self.created, self.started = None, None
+
+    def create_window(self, title, url, **kw):
+        self.created = (title, url, kw)
+        return self.window
+
+    def start(self, **kw):
+        self.started = kw
+        if self.fail:
+            raise RuntimeError("no WebView2 runtime")
+        if self.on_start:
+            self.on_start(self)
+
+
+class FakeCore:
+    def __init__(self, running=False):
+        self.job_running = running
+        self.keep_alive = False
+        self.cancelled = False
+
+    def cancel_job(self):
+        self.cancelled = True
+        self.job_running = False
+
+
+class FakeHttpd:
+    def __init__(self):
+        self.stopped = False
+
+    def shutdown(self):
+        self.stopped = True
+
+
+class FakeThread:
+    def join(self, timeout=None):
+        pass
+
+
+class NativeWindow(unittest.TestCase):
+    def run_native(self, wv, core=None):
+        core = core or FakeCore()
+        httpd = FakeHttpd()
+        with mock.patch.object(app.server, "write_log"):
+            ok = app.run_native(wv, core, httpd, FakeThread(), "http://127.0.0.1:5/?t=k")
+        return ok, core, httpd
+
+    def test_a_window_of_its_own_is_created(self):
+        wv = FakeWebview()
+        ok, core, httpd = self.run_native(wv)
+        self.assertTrue(ok)
+        title, url, kw = wv.created
+        self.assertEqual((title, url), ("iPod Dropper", "http://127.0.0.1:5/?t=k"))
+        self.assertEqual((kw["width"], kw["height"]), (1180, 780))
+        self.assertTrue(httpd.stopped, "the server should stop when the window closes")
+        self.assertTrue(core.keep_alive, "the window, not a timer, decides when the program ends")
+
+    def test_windows_uses_the_edge_web_view(self):
+        wv = FakeWebview()
+        with mock.patch.object(app.sys, "platform", "win32"):
+            self.run_native(wv)
+        self.assertEqual(wv.started.get("gui"), "edgechromium")
+
+    def test_a_window_that_cannot_start_hands_back_to_the_caller(self):
+        ok, core, httpd = self.run_native(FakeWebview(fail=True))
+        self.assertFalse(ok)
+        self.assertFalse(core.keep_alive)
+        self.assertFalse(httpd.stopped, "the server must keep running for the fallback window")
+
+    def test_closing_while_songs_are_copying_asks_first(self):
+        wv = FakeWebview(confirm=False)
+        core = FakeCore(running=True)
+        seen = []
+
+        def on_start(w):
+            seen.append(w.window.events.closing.handlers[0]())
+            core.job_running = False                  # (a real window would simply stay open until the copy ends)
+        wv.on_start = on_start
+        self.run_native(wv, core)
+        self.assertEqual(seen, [False], "answering No keeps the window open")
+        self.assertFalse(core.cancelled)
+        self.assertIn("still being copied", wv.window.asked[0])
+
+    def test_closing_while_copying_and_confirming_stops_after_the_current_song(self):
+        wv = FakeWebview(confirm=True)
+        core = FakeCore(running=True)
+        seen = []
+        wv.on_start = lambda w: seen.append(w.window.events.closing.handlers[0]())
+        ok, core, httpd = self.run_native(wv, core)
+        self.assertEqual(seen, [True])
+        self.assertTrue(core.cancelled)
+        self.assertTrue(httpd.stopped)
+
+    def test_closing_when_idle_just_closes(self):
+        wv = FakeWebview()
+        seen = []
+        wv.on_start = lambda w: seen.append(w.window.events.closing.handlers[0]())
+        self.run_native(wv)
+        self.assertEqual(seen, [True])
+        self.assertEqual(wv.window.asked, [])
 
 
 if __name__ == "__main__":

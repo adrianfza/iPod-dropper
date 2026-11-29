@@ -134,6 +134,7 @@ class Core:
         self._stop = threading.Event()
         self._poll_wake = threading.Event()
         self._poller: Optional[threading.Thread] = None
+        self.keep_alive = False               # True when a native window owns the program's lifetime
         if poll:
             self._poller = threading.Thread(target=self._poll_loop, daemon=True, name="ipod-poll")
             self._poller.start()
@@ -157,6 +158,8 @@ class Core:
         return self.job is not None and self.job.state == "running"
 
     def should_exit(self) -> bool:
+        if self.keep_alive:
+            return False                       # the window decides when the program ends
         if self.job_running:
             return False                       # never walk away from a copy in progress
         now = time.time()

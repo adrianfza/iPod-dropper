@@ -5,9 +5,11 @@
     python app.py --demo --model MA127
     python app.py --classic       the old, plain window (app_classic.py)
 
-How it works: this program starts a tiny web server that listens only on this computer
-(server.py) and opens the page in an app-style window of Microsoft Edge or Google Chrome, which
-every Windows 10/11 PC already has.  Close the window and the program ends by itself.
+How it works: the window is drawn with web technology, but nothing goes near the internet.  This
+program starts a tiny server that listens only on this computer (server.py) and shows its page in
+a window of its own (the pywebview package, which uses the web view built into Windows) - or, if
+that is not installed, in an app-style Microsoft Edge / Google Chrome window.  Close the window
+and the program ends.
 """
 from __future__ import annotations
 
@@ -17,8 +19,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
+import time
 import traceback
-import webbrowser
 from typing import List, Optional
 
 import server
@@ -127,7 +130,7 @@ def profile_dir() -> str:
 
 
 def open_window(url: str, browser: Optional[str] = None, size=(1180, 780)) -> bool:
-    """Open `url` as an app window.  Falls back to the default browser's normal tab."""
+    """Open `url` as an app-style Edge/Chrome window (no tabs, no address bar).  False if there is none."""
     for exe in ([browser] if browser else browser_candidates()):
         try:
             server.write_log(f"opening the window with {exe}")
@@ -141,12 +144,54 @@ def open_window(url: str, browser: Optional[str] = None, size=(1180, 780)) -> bo
             return True
         except OSError:
             continue
-    say("Edge or Chrome was not found, so the page is opened in your default browser instead.")
-    server.write_log("no Edge/Chrome found; fell back to the default browser")
+    server.write_log("no Edge/Chrome found for an app window")
+    return False
+
+
+def load_native():
+    """pywebview (a real application window around the system's web view), if it is installed."""
     try:
-        return bool(webbrowser.open(url))
+        import webview
+        return webview
     except Exception:
+        return None
+
+
+def run_native(webview, core, httpd, thread, url: str) -> bool:
+    """Show the page in its own application window; returns when that window is closed.
+
+    False means the window could not be created (the caller then tries something else).
+    """
+    core.keep_alive = True                    # closing the window, not a timer, ends the program
+    try:
+        window = webview.create_window(APP_NAME, url, width=1180, height=780, min_size=(760, 520))
+
+        def on_closing():
+            if core.job_running:
+                try:
+                    stop = window.create_confirmation_dialog(
+                        APP_NAME, "Songs are still being copied to the iPod.\n\n"
+                                  "Stop after the current song and close?")
+                except Exception:
+                    stop = True
+                if not stop:
+                    return False
+                core.cancel_job()
+            return True
+
+        window.events.closing += on_closing
+        webview.start(gui="edgechromium" if sys.platform == "win32" else None)
+    except Exception:
+        server.write_log("native window failed:\n" + traceback.format_exc())
+        core.keep_alive = False
         return False
+    # the window is gone: let a copy that is still finishing its current song write its database
+    end = time.time() + 120
+    while core.job_running and time.time() < end:
+        time.sleep(0.2)
+    httpd.shutdown()
+    thread.join(10)
+    return True
 
 
 def parse(argv: Optional[List[str]]) -> argparse.Namespace:
@@ -156,6 +201,7 @@ def parse(argv: Optional[List[str]]) -> argparse.Namespace:
     p.add_argument("--classic", action="store_true", help="open the old plain window")
     p.add_argument("--no-window", action="store_true", help="only start the server and print the address")
     p.add_argument("--browsers", action="store_true", help="show which browser would be used for the window")
+    p.add_argument("--web", action="store_true", help="use an Edge/Chrome app window instead of the native window")
     p.add_argument("--browser", help="path of the browser to use for the window")
     p.add_argument("--port", type=int, default=0, help=argparse.SUPPRESS)
     p.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
@@ -202,9 +248,23 @@ def main(argv: Optional[List[str]] = None) -> int:
         url = f"{base}/?t={core.token}"
         if args.no_window:
             say(url)
-        elif not open_window(url, args.browser):
-            alert(f"Could not open a window.\nOpen this address in a browser:\n{url}")
-        server.serve(core, httpd)
+            server.serve(core, httpd)
+            return 0
+        thread = threading.Thread(target=server.serve, args=(core, httpd), daemon=True, name="server")
+        thread.start()
+        webview = None if (args.web or args.browser) else load_native()
+        if webview is not None and run_native(webview, core, httpd, thread, url):
+            return 0
+        if not open_window(url, args.browser):
+            httpd.shutdown()
+            alert(f"{APP_NAME} could not open its window.\n\n"
+                  "Install the window component once:\n    python -m pip install pywebview\n\n"
+                  "(or use the ready-made iPodDropper.exe from the Releases page).\n\n"
+                  f"Details: {server.log_file_path()}")
+            return 1
+        say("The native window is not available here, so an Edge/Chrome app window was opened.")
+        while thread.is_alive():              # the window sends a heartbeat; the server ends when it stops
+            thread.join(0.5)
         return 0
     except Exception:
         text = traceback.format_exc()

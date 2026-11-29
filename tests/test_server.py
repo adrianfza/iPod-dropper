@@ -366,6 +366,14 @@ class ServerCase(unittest.TestCase):
         core.job = server.Job(1)
         self.assertFalse(core.should_exit())                              # never quit mid-copy
 
+    def test_a_native_window_owns_the_lifetime(self):
+        core = self.core
+        core.keep_alive = True
+        core.started -= server.START_TIMEOUT + 1
+        core.bye()
+        core.bye_at -= server.BYE_GRACE + 1
+        self.assertFalse(core.should_exit())                              # only the window closing ends the program
+
     def test_token_may_travel_in_the_url_for_beacons(self):
         req = urllib.request.Request(f"{self.url}/api/bye?t={self.core.token}", data=b"", method="POST")
         with urllib.request.urlopen(req, timeout=10) as r:

@@ -1,1 +1,3 @@
 mutagen>=1.47
+# the window itself (a native app window around Windows' built-in web view); Windows only
+pywebview>=5.3; sys_platform == "win32"

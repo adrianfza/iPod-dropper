@@ -14,11 +14,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
       - run: python -m pip install -r requirements.txt pyinstaller
       - name: Build
         shell: cmd
-        run: python -m PyInstaller --noconfirm --onefile --windowed --name iPodDropper --add-data "web;web" --exclude-module tkinter --exclude-module app_classic app.py
+        run: python -m PyInstaller --noconfirm --onefile --windowed --name iPodDropper --icon assets\icon.ico --add-data "web;web" --collect-all webview --collect-all pythonnet --collect-all clr_loader --exclude-module tkinter --exclude-module app_classic app.py
       - name: Publish
         uses: softprops/action-gh-release@v2
         with:

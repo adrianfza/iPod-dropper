@@ -13,21 +13,30 @@ iPod Photo/Color, Mini, 5th gen. It **refuses** to touch iPod nano 3rd gen+, cla
 
 ## Run it
 
+**The easy way:** take `iPodDropper.exe` from the [Releases](../../releases) page and double-click it.
+No Python needed. (Or build it yourself: double-click `build_exe.bat`, result: `dist\iPodDropper.exe`.)
+
+**From the source:**
+
 1. Install Python 3.10 or newer from python.org (tick "Add python.exe to PATH").
 2. In this folder: `pip install -r requirements.txt`
 3. `python app.py`
 
-Or take `iPodDropper.exe` from the [Releases](../../releases) page, or build it yourself by
-double-clicking `build_exe.bat` once (result: `dist\iPodDropper.exe`).
+### It is a real app, not a browser
 
-The window is a small web page shown in an app-style window (no tabs, no address bar) of
-**Microsoft Edge** (already part of Windows 10/11) or **Google Chrome**. It listens only on your own
-computer, and closing the window ends the program.
+The program opens a window of its own: its own title bar, taskbar button and icon, no tabs and no
+address bar. The interface is drawn with web technology, using the web view that is already built
+into Windows 10/11 (WebView2, the engine inside Edge) through the `pywebview` package, but it is not a
+web site and nothing goes near the internet:
 
-If you get an ordinary browser tab instead, the program did not find Edge or Chrome. Run
-`python app.py --browsers` to see what it finds (and send me the output), or point it at one with
-`python app.py --browser "C:\path\to\msedge.exe"`. The details are logged in
-`%LOCALAPPDATA%\iPodDropper\ipoddropper.log`.
+* the program never makes an outgoing connection; it does not even check for updates;
+* the window talks to the program over a private connection that only exists inside your computer
+  (`127.0.0.1`, with a random key that changes every run), and the page is locked so it may only talk to
+  that one place.
+
+If Windows 10 has no WebView2 (rare), install the "WebView2 Runtime" from Microsoft once. If the
+window component is not installed, the program tries an app-style Edge/Chrome window instead (and says
+so); `python app.py --browsers` shows which one it would use, `--web` forces it.
 
 MP3, M4A (AAC) and WAV go onto the iPod untouched. FLAC, OGG, Opus, WMA etc. are converted to MP3
 automatically **if `ffmpeg` is available** (`winget install ffmpeg`, or put `ffmpeg.exe` next to the
@@ -127,7 +136,7 @@ title + artist + album match.
 * `ipod_models.py` - model number -> name/generation/capacity/picture family (generated from libgpod's
   table by `tools/make_models.py`).
 * `server.py` - the local API; `web/` - the window (plain HTML/CSS/JavaScript, no build step).
-* `app.py` - starts both and opens the window; `demo.py` - the pretend iPod; `app_classic.py` - the old window.
+* `app.py` - starts both and opens the window (pywebview; falls back to an Edge/Chrome app window); `demo.py` - the pretend iPod; `app_classic.py` - the old window.
 * `tests/` - tests that use **libgpod** as the reference implementation (output is byte-for-byte
   identical to libgpod's own for the same tracks) and a real Chromium that drags, drops and pastes
   like a person. Needs `libgpod-dev`, gcc and ffmpeg, then

@@ -168,6 +168,7 @@ svg { display: block; }
 .c-time { padding-right: 0 !important; }
 
 #list:focus { outline: none; }
+#list, #nav { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--text) 25%, transparent) transparent; }
 #list { flex: 1; overflow-y: auto; position: relative; padding-bottom: 28px; }
 #rows { position: relative; }
 .row { height: var(--row-h); position: relative; content-visibility: auto; contain-intrinsic-size: auto var(--row-h); }

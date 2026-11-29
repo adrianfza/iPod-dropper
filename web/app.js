@@ -975,6 +975,10 @@
     $('#main').append(els.toolbar, wrap);
 
     bindFileDrops(); bindKeys();
+    document.addEventListener('contextmenu', function (e) {          // this is an app: no "Back / Reload / Inspect" menu
+      if (!e.target.closest || !e.target.closest('input, textarea')) e.preventDefault();
+    });
+    window.__ipodNotice = function (message) { toast(message); };    // used by the app window shell
     renderAll();
     pollStatus();
     var ping = function () { api('POST', 'ping').catch(function () { }); };
